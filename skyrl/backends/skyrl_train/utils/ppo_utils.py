@@ -413,6 +413,7 @@ class BaseFunctionRegistry:
 class AdvantageEstimator(StrEnum):
     GAE = "gae"
     GRPO = "grpo"
+    SF_GRPO = "sf-grpo"
     RLOO = "rloo"
     REINFORCE_PP = "reinforce++"
     MAXRL = "maxrl"
@@ -1470,6 +1471,12 @@ def compute_grpo_outcome_advantage(
         scores = scores.unsqueeze(-1) * response_mask
 
     return scores, scores
+
+
+@register_advantage_estimator(AdvantageEstimator.SF_GRPO)
+def compute_sf_grpo_outcome_advantage(*args, **kwargs):
+    """GRPO baseline; the trainer adds token-aligned credit after broadcasting to steps."""
+    return compute_grpo_outcome_advantage(*args, **kwargs)
 
 
 @register_advantage_estimator(AdvantageEstimator.MAXRL)

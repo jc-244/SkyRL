@@ -17,7 +17,7 @@ from .harbor_generator import (
 from .remote import map_task_path, post_idempotent_json
 
 
-def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=False):
+def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=False, sf_grpo=False):
     """Translate a group into turns, optionally retaining service-computed advantages."""
     if result["status"] == "failed":
         logger.warning("ForkRL group failed: {}", result.get("error"))
@@ -27,12 +27,17 @@ def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=F
                 stop_reason="error",
                 e2e_time=elapsed,
                 step_advantages=[] if use_step_advantages else None,
+                step_credit=[] if sf_grpo else None,
             )
             for tid in trajectory_ids
         ]
     if result.get("schema") != "forkrl.group_result/v0":
         raise ValueError("ForkRL returned no group result")
-    if not use_step_advantages and (result["start"]["kind"] != "s0" or result["credit_config"]["rule"] != "off"):
+    if sf_grpo and (result["start"]["kind"] != "s0" or result["credit_config"]["rule"] != "blame"):
+        raise ValueError("sf-grpo requires ForkRL start=s0 and credit.rule=blame")
+    if not (use_step_advantages or sf_grpo) and (
+        result["start"]["kind"] != "s0" or result["credit_config"]["rule"] != "off"
+    ):
         raise ValueError("Native GRPO/DAPO requires ForkRL start=s0 and credit.rule=off")
     rollouts = result["rollouts"]
     indexed = ["index" in rollout for rollout in rollouts]
@@ -63,6 +68,7 @@ def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=F
                     e2e_time=elapsed,
                     exception_info={"exception_message": rollout.get("error")},
                     step_advantages=[] if use_step_advantages else None,
+                    step_credit=[] if sf_grpo else None,
                 )
             )
             continue
@@ -76,15 +82,23 @@ def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=F
             field: [turn[field] for turn in turns] for field in ("prompt_token_ids", "completion_token_ids", "logprobs")
         }
         step_advantages = None
-        if use_step_advantages:
+        step_credit = None
+        if use_step_advantages or sf_grpo:
             turn_ids = [turn["turn"] for turn in turns]
             if any(not isinstance(t, int) or t < 1 for t in turn_ids) or any(
                 left >= right for left, right in zip(turn_ids, turn_ids[1:])
             ):
                 raise ValueError("ForkRL turns must have increasing positive turn IDs")
+        if use_step_advantages:
             step_advantages = [turn.get("advantage") for turn in turns]
             if any(not isinstance(a, (int, float)) or not math.isfinite(a) for a in step_advantages):
                 raise ValueError("Every trainable ForkRL turn must have a finite advantage")
+        if sf_grpo:
+            if any("baseline" not in turn.get("components", {}) for turn in turns):
+                raise ValueError("sf-grpo requires per-turn credit components")
+            step_credit = [turn["components"].get("credit", 0.0) for turn in turns]
+            if any(not isinstance(c, (int, float)) or not math.isfinite(c) or c > 0 for c in step_credit):
+                raise ValueError("sf-grpo credit must be finite and non-positive")
         for turn in turns:
             if (
                 not turn["prompt_token_ids"]
@@ -102,6 +116,7 @@ def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=F
                 stop_reason="context_length" if stop == "context_limit" else "complete",
                 e2e_time=elapsed,
                 step_advantages=step_advantages,
+                step_credit=step_credit,
             )
         )
     return outputs
@@ -110,11 +125,12 @@ def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=F
 class ForkRLGenerator(HarborGenerator):
     """Submit once per task group, poll, and reuse Harbor's step-wise output conversion."""
 
-    def __init__(self, *args, run_id: str = "default", **kwargs):
+    def __init__(self, *args, run_id: str = "default", sf_grpo: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.remote.endpoint:
             raise ValueError("ForkRL requires generator.remote.endpoint")
         self.run_id = run_id
+        self.sf_grpo = sf_grpo
         # Filled by HarborExp after the trainer computes its training horizon.
         self.total_steps: int | None = None
 
@@ -167,6 +183,7 @@ class ForkRLGenerator(HarborGenerator):
                         e2e_time=self.remote.timeout_sec,
                         exception_info={"exception_message": "Remote group deadline exceeded"},
                         step_advantages=[] if self.remote.use_step_advantages else None,
+                        step_credit=[] if self.sf_grpo else None,
                     )
                 return
             try:
@@ -175,6 +192,7 @@ class ForkRLGenerator(HarborGenerator):
                     [tids[i] for i in indices],
                     elapsed,
                     use_step_advantages=self.remote.use_step_advantages,
+                    sf_grpo=self.sf_grpo,
                 )
                 for index, output in zip(indices, converted, strict=True):
                     outputs[index] = output

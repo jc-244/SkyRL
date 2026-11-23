@@ -8,6 +8,13 @@ from skyrl.train.trainer import RayPPOTrainer
 
 def validate_forkrl_credit_config(cfg):
     """Reject settings that would merge, discard or recompute remote per-turn credit."""
+    if cfg.trainer.algorithm.advantage_estimator == "sf-grpo":
+        if cfg.generator.remote.protocol != "forkrl" or not cfg.generator.step_wise_trajectories:
+            raise ValueError("sf-grpo requires ForkRL step-wise rollouts")
+        if cfg.generator.remote.use_step_advantages:
+            raise ValueError("sf-grpo computes normal GRPO locally; use_step_advantages must be false")
+        if cfg.trainer.algorithm.advantage_batch_normalize or cfg.trainer.critic.model.path is not None:
+            raise ValueError("sf-grpo requires advantage_batch_normalize=false and no critic")
     if not cfg.generator.remote.use_step_advantages:
         return
     required = {

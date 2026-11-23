@@ -1027,6 +1027,19 @@ class RayPPOTrainer:
             },
         )
         training_input.metadata = {"uids": uids}
+        if self.cfg.trainer.algorithm.advantage_estimator == "sf-grpo":
+            adjustments = generator_output.get("advantage_adjustments")
+            if adjustments is None or len(adjustments) != len(response_ids):
+                raise ValueError("sf-grpo requires credit aligned with every response")
+            credit = torch.zeros_like(rewards_tensor)
+            for row, (tokens, delta) in enumerate(zip(response_ids, adjustments, strict=True)):
+                if len(delta) != len(tokens):
+                    raise ValueError("sf-grpo credit length does not match response tokens")
+                if delta:
+                    credit[row, -len(delta) :] = torch.as_tensor(delta, dtype=credit.dtype)
+            if not torch.isfinite(credit).all() or (credit > 0).any():
+                raise ValueError("sf-grpo credit must be finite and non-positive")
+            training_input["advantage_adjustments"] = credit
         if generator_output.get("reward_valid") is not None:
             training_input.metadata["reward_valid"] = generator_output["reward_valid"]
         if generator_output.get("is_last_step", None) is not None:
@@ -1312,6 +1325,11 @@ class RayPPOTrainer:
                 grpo_norm_by_std=self.cfg.trainer.algorithm.grpo_norm_by_std,
                 reward_valid=reward_valid,
             )
+        if self.cfg.trainer.algorithm.advantage_estimator == "sf-grpo":
+            # Add after the GRPO baseline is broadcast: only blamed steps carry negative credit.
+            credit = data.pop("advantage_adjustments")
+            mask = data["response_mask"].bool() & data["loss_mask"].bool()
+            advantages = advantages + credit.to(advantages.device) * mask
         data["returns"] = returns
         data["advantages"] = advantages
 

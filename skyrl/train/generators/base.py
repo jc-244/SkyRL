@@ -44,6 +44,8 @@ class GeneratorOutput(TypedDict):
     # Per-row outcome validity, independent of token loss masking. None means all valid.
     # Repeat the rollout's validity on every turn in step-wise output.
     reward_valid: NotRequired[Optional[List[bool]]]
+    # Extra credit aligned with response tokens; separate from task rewards.
+    advantage_adjustments: NotRequired[Optional[List[List[float]]]]
     loss_masks: List[List[int]]
     stop_reasons: Optional[List[str]]
     rollout_metrics: Optional[Dict[str, Any]]

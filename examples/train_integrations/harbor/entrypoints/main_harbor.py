@@ -94,6 +94,7 @@ class HarborExp(BasePPOExp):
 
             generator_class = ForkRLGenerator
             generator_kwargs["run_id"] = cfg.trainer.run_name
+            generator_kwargs["sf_grpo"] = cfg.trainer.algorithm.advantage_estimator == "sf-grpo"
         return generator_class(
             generator_cfg=cfg.generator,
             harbor_cfg=cfg.harbor_trial_config,  # Pass harbor config to the generator

@@ -72,6 +72,8 @@ class HarborTrajectoryOutput:
     exception_info: Optional[dict] = None
     # Optional advantages from the remote credit service, one per LLM turn.
     step_advantages: Optional[List[float]] = None
+    # Additional credit per turn, applied on top of SkyRL's normal GRPO advantage.
+    step_credit: Optional[List[float]] = None
 
 
 def build_step_wise_generator_output(
@@ -90,6 +92,10 @@ def build_step_wise_generator_output(
     if use_step_advantages and any(t.step_advantages is None for t in trajectory_outputs):
         raise ValueError("Cannot mix remote and reward-based advantages in one batch")
     step_advantages: List[float] = []
+    use_step_credit = any(t.step_credit is not None for t in trajectory_outputs)
+    if use_step_credit and any(t.step_credit is None for t in trajectory_outputs):
+        raise ValueError("Cannot mix rollouts with and without per-step credit")
+    advantage_adjustments: List[List[float]] = []
 
     # 1. Identify failed instances. If any rollout for prompt P failed, mask all rollouts for P (conservative).
     timeout_instance_ids = set()
@@ -155,6 +161,8 @@ def build_step_wise_generator_output(
             out_trajectory_generation_times.append(traj.e2e_time)
             if use_step_advantages:
                 step_advantages.append(0.0)
+            if use_step_credit:
+                advantage_adjustments.append([0.0])
             continue
 
         # 2.2. For successful trajectories, emit one entry per step.
@@ -171,6 +179,8 @@ def build_step_wise_generator_output(
         n_turns = len(completion_token_ids_per_turn)
         if use_step_advantages and len(traj.step_advantages) != n_turns:
             raise ValueError("Remote advantages must match the rollout's turns")
+        if use_step_credit and len(traj.step_credit) != n_turns:
+            raise ValueError("Remote credit must match the rollout's turns")
         assert len(prompt_token_ids_per_turn) == n_turns and len(logprobs_per_turn) == n_turns, (
             f"Malformed rollout_details (prompts={len(prompt_token_ids_per_turn)}, completions={n_turns}, "
             f"logprobs={len(logprobs_per_turn)})."
@@ -208,6 +218,8 @@ def build_step_wise_generator_output(
             out_trajectory_generation_times.append(traj.e2e_time)
             if use_step_advantages:
                 step_advantages.append(traj.step_advantages[t] if any(step_loss_mask) else 0.0)
+            if use_step_credit:
+                advantage_adjustments.append([traj.step_credit[t] * mask for mask in step_loss_mask])
 
         # 2.5. For trajectory-level metrics, record the last turn's prompt IDs and response IDs which
         # contains the entire trajectory.
@@ -264,6 +276,8 @@ def build_step_wise_generator_output(
     )
     if use_step_advantages:
         output["step_advantages"] = step_advantages
+    if use_step_credit:
+        output["advantage_adjustments"] = advantage_adjustments
     return output
 
 
