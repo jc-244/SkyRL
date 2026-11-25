@@ -24,7 +24,8 @@ class RemoteHarborConfig:
     endpoint: str | None = None
     """CPU-host service URL reached through SSH; None runs Harbor locally."""
     inference_url: str | None = None
-    """SkyRL's /v1 inference URL as reached from the CPU host."""
+    """SkyRL's /v1 inference URL as reached from the CPU host. Trial protocol only: ForkRL uses its own
+    service.inference_url."""
     local_task_root: str | None = None
     """Dataset root on the GPU host; symlinks are resolved before mapping paths."""
     remote_task_root: str | None = None

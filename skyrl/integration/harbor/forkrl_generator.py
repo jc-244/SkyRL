@@ -125,12 +125,13 @@ def group_trajectories(result, trajectory_ids, elapsed, *, use_step_advantages=F
 class ForkRLGenerator(HarborGenerator):
     """Submit once per task group, poll, and reuse Harbor's step-wise output conversion."""
 
-    def __init__(self, *args, run_id: str = "default", sf_grpo: bool = False, **kwargs):
+    def __init__(self, *args, run_id: str = "default", sf_grpo: bool = False, sf_grpo_lam: float = 0.3, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.remote.endpoint:
             raise ValueError("ForkRL requires generator.remote.endpoint")
         self.run_id = run_id
         self.sf_grpo = sf_grpo
+        self.sf_grpo_lam = sf_grpo_lam
         # Filled by HarborExp after the trainer computes its training horizon.
         self.total_steps: int | None = None
 
@@ -168,6 +169,11 @@ class ForkRLGenerator(HarborGenerator):
                 body["total_steps"] = self.total_steps
             if self.remote.max_turns is not None:
                 body["max_turns"] = self.remote.max_turns
+            # The trainer owns these settings; the service uses them in place of its own (Mark, ForkRL
+            # docs/architecture.md §8).
+            body["model_name"] = self._harbor_trial_config_template["agent"]["model_name"]
+            if not self.remote.use_step_advantages:
+                body["credit"] = {"rule": "blame", "lam": self.sf_grpo_lam} if self.sf_grpo else {"rule": "off"}
             try:
                 result, elapsed = await self._run_remote_group(body)
             except TimeoutError:
