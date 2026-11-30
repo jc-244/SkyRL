@@ -19,6 +19,10 @@ from skyrl.backends.skyrl_train.inference_servers.base import (
     ConversationType,
     InferenceEngineInterface,
 )
+from skyrl.integration.harbor.masking import (
+    TIMEOUT_MASK_INSTANCE_FRACTION,
+    mask_failed_trials,
+)
 from skyrl.integration.harbor.remote import (
     RemoteHarborConfig,
     map_task_path,
@@ -62,8 +66,7 @@ class HarborTrajectoryOutput:
     rollout_details: Optional[List[RolloutDetail]] = None
     reward: float = 0.0
     num_turns: int = 0
-    # One of: "complete", "context_length", "search_limits_exhausted", "environment_error", "agent_timeout", "error". Used by
-    # `build_step_wise_generator_output` to decide whether to skip the entire prompt group.
+    # Used to distinguish scored stops, individual environment failures, and unclassified errors.
     stop_reason: str = "complete"
     # End-to-end wall-clock time (seconds) to generate this trajectory. Optional: left as None if
     # timing was not recorded.
@@ -77,16 +80,17 @@ class HarborTrajectoryOutput:
 
 
 def build_step_wise_generator_output(
-    trajectory_outputs: List[HarborTrajectoryOutput], overlong_filtering: bool
+    trajectory_outputs: List[HarborTrajectoryOutput],
+    overlong_filtering: bool,
+    timeout_mask_instance_fraction: float = TIMEOUT_MASK_INSTANCE_FRACTION,
 ) -> GeneratorOutput:
     """Flatten per-trajectory rollout details into one entry per LLM turn.
 
     Steps for one trajectory are emitted contiguously and the last step has
-    ``is_last_step=True``. Failures (timeout / unknown error / empty rollout
-    details) are batched per ``instance_id``: if any rollout for prompt P
-    failed, all rollouts for P are replaced with single zeroed-out
-    placeholder steps. Context-length, search-limit and environment-state failures mask only their own trajectory;
-    remote searches without partial tokens use a single masked placeholder.
+    ``is_last_step=True``. A failed trajectory (timeout / unknown error / empty
+    rollout details) is replaced with a single zeroed-out placeholder step, and
+    so is every other rollout of its prompt when ``mask_failed_trials`` masks
+    the whole instance.
     """
     use_step_advantages = any(t.step_advantages is not None for t in trajectory_outputs)
     if use_step_advantages and any(t.step_advantages is None for t in trajectory_outputs):
@@ -97,25 +101,17 @@ def build_step_wise_generator_output(
         raise ValueError("Cannot mix rollouts with and without per-step credit")
     advantage_adjustments: List[List[float]] = []
 
-    # 1. Identify failed instances. If any rollout for prompt P failed, mask all rollouts for P (conservative).
-    timeout_instance_ids = set()
-    error_instance_ids = set()
-    all_instance_ids = set()
-    num_timeout_trajectories = 0
-    num_error_trajectories = 0
-    for traj in trajectory_outputs:
-        instance_id = traj.trajectory_id.instance_id
-        all_instance_ids.add(instance_id)
-        if traj.stop_reason == "agent_timeout":
-            num_timeout_trajectories += 1
-            timeout_instance_ids.add(instance_id)
-        elif traj.stop_reason == "error" or (
-            traj.rollout_details is None
-            and traj.stop_reason not in {"context_length", "search_limits_exhausted", "environment_error"}
-        ):
-            num_error_trajectories += 1
-            error_instance_ids.add(instance_id)
-    masked_instance_ids = timeout_instance_ids | error_instance_ids
+    # 1. Decide which trajectories to mask. A completed trajectory must contain rollout details.
+    masked, masking_counts = mask_failed_trials(
+        [
+            (
+                traj.trajectory_id.instance_id,
+                "error" if traj.stop_reason == "complete" and not traj.rollout_details else traj.stop_reason,
+            )
+            for traj in trajectory_outputs
+        ],
+        timeout_mask_instance_fraction,
+    )
 
     # 2. Walk trajectories and emit one entry of GeneratorOutput per step.
     prompt_token_ids: List[List[int]] = []
@@ -137,13 +133,13 @@ def build_step_wise_generator_output(
     # One generation time per emitted step, aligned 1:1 with the flattened per-step arrays above.
     # Per trajectory we replicate its trajectory-level e2e_time across all of its steps.
     out_trajectory_generation_times: List[Optional[float]] = []
-    for traj in trajectory_outputs:
+    unmasked_instances = {t.trajectory_id.instance_id for t, skip in zip(trajectory_outputs, masked) if not skip}
+    for traj, is_masked in zip(trajectory_outputs, masked):
         tid = traj.trajectory_id
 
         # 2.1. Keep a reward slot even when a search returned no partial tokens.
-        masked_group = tid.instance_id in masked_instance_ids
         if (
-            masked_group
+            is_masked
             or traj.stop_reason in {"search_limits_exhausted", "environment_error"}
             or (traj.stop_reason == "context_length" and not traj.rollout_details)
         ):
@@ -152,9 +148,9 @@ def build_step_wise_generator_output(
             rewards.append(0.0)
             # Infrastructure failures have no measured outcome. Budget/context stops
             # retain their task-defined zero reward even when no tokens can train.
-            reward_valid.append(not masked_group and traj.stop_reason != "environment_error")
+            reward_valid.append(tid.instance_id in unmasked_instances and traj.stop_reason != "environment_error")
             loss_masks.append([0])
-            stop_reasons.append("error" if masked_group else traj.stop_reason)
+            stop_reasons.append("error" if is_masked else traj.stop_reason)
             is_last_step_list.append(True)
             out_trajectory_ids.append(tid)
             rollout_logprobs_list.append([0.0])
@@ -247,9 +243,7 @@ def build_step_wise_generator_output(
     else:
         rollout_metrics = {}
 
-    rollout_metrics["generate/num_timeout_trajectories"] = num_timeout_trajectories
-    rollout_metrics["generate/num_error_trajectories"] = num_error_trajectories
-    rollout_metrics["generate/num_masked_instances"] = len(masked_instance_ids)
+    rollout_metrics.update({f"generate/{name}": count for name, count in masking_counts.items()})
     rollout_metrics["generate/trajectories_context_length_exceeded"] = sum(
         t.stop_reason == "context_length" for t in trajectory_outputs
     )
@@ -431,7 +425,9 @@ class HarborGenerator(GeneratorInterface):
             progress.close()
 
         output = build_step_wise_generator_output(
-            all_outputs, overlong_filtering=self.generator_cfg.apply_overlong_filtering
+            all_outputs,
+            overlong_filtering=self.generator_cfg.apply_overlong_filtering,
+            timeout_mask_instance_fraction=self.generator_cfg.timeout_mask_instance_fraction,
         )
         output["rollout_metrics"].update(trial_metrics(all_attempts))
         return output

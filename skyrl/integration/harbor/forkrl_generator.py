@@ -227,7 +227,11 @@ class ForkRLGenerator(HarborGenerator):
         async with asyncio.TaskGroup() as tasks:
             for indices in groups.values():
                 tasks.create_task(run(indices))
-        return build_step_wise_generator_output(outputs, overlong_filtering=self.generator_cfg.apply_overlong_filtering)
+        return build_step_wise_generator_output(
+            outputs,
+            overlong_filtering=self.generator_cfg.apply_overlong_filtering,
+            timeout_mask_instance_fraction=self.generator_cfg.timeout_mask_instance_fraction,
+        )
 
     async def _run_remote_group(self, body):
         started = time.monotonic()
