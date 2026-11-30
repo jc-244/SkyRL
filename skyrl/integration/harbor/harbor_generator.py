@@ -307,7 +307,7 @@ class HarborGenerator(GeneratorInterface):
             else RemoteHarborConfig()
         )
         # ForkRL calls vLLM at its own service.inference_url, so only the trial protocol needs one here
-        # (Mark, ForkRL docs/architecture.md §8).
+        # (Mark; see examples/train_integrations/harbor/README_tmax890.md).
         if self.remote.endpoint and not all(
             (
                 self.remote.inference_url or self.remote.protocol == "forkrl",

@@ -1203,7 +1203,7 @@ class AlgorithmConfig(BaseConfig):
     ``"reinforce++"``, or custom via ``AdvantageEstimatorRegistry``."""
     sf_grpo_lam: float = 0.3
     """``sf-grpo`` only: the penalty on each blamed step, sent to the ForkRL service with every group
-    (Mark, ForkRL docs/architecture.md §8)."""
+    (Mark; see examples/train_integrations/harbor/README_tmax890.md)."""
     kl_ctrl: KLCtrlConfig = field(default_factory=KLCtrlConfig)
     """Only used when ``use_kl_in_reward=True`` (not applied when ``use_kl_loss=True``).
     Uses ``kl_loss_coef`` as the initial KL coefficient."""

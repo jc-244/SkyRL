@@ -169,8 +169,8 @@ class ForkRLGenerator(HarborGenerator):
                 body["total_steps"] = self.total_steps
             if self.remote.max_turns is not None:
                 body["max_turns"] = self.remote.max_turns
-            # The trainer owns these settings; the service uses them in place of its own (Mark, ForkRL
-            # docs/architecture.md §8).
+            # The trainer owns these settings; the service uses them in place of its own (Mark; see
+            # examples/train_integrations/harbor/README_tmax890.md).
             body["model_name"] = self._harbor_trial_config_template["agent"]["model_name"]
             if not self.remote.use_step_advantages:
                 body["credit"] = {"rule": "blame", "lam": self.sf_grpo_lam} if self.sf_grpo else {"rule": "off"}
