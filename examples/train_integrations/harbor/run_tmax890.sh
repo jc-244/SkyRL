@@ -13,8 +13,8 @@ EVAL_DATA="['$DATA_DIR/terminal-bench-2.0']"
 #-----------------------
 # Directory setup
 #-----------------------
-RUN_NAME="tmax890-qwen35-4b-sf-grpo-3epochs-20261123-coffee"
-STORAGE_ROOT="/local/data/jc6183/tmax890-20261123/run"
+RUN_NAME="tmax890-qwen35-4b-sf-grpo-64k"
+STORAGE_ROOT="/local/data/jc6183/$RUN_NAME"
 TRIALS_DIR="$STORAGE_ROOT/trials"
 CKPTS_DIR="$STORAGE_ROOT/ckpts"
 EXPORTS_DIR="$STORAGE_ROOT/exports"
@@ -25,7 +25,7 @@ LOG_DIR="$STORAGE_ROOT/logs"
 #-----------------------
 N_SAMPLES_PER_PROMPT=8
 MINI_BATCH_SIZE=16
-MAX_MODEL_LEN=32768
+MAX_MODEL_LEN=65536
 
 # Algorithmic parameters
 LOSS_REDUCTION="token_mean"  # with step-wise training, we have to use token_mean to be prefix-merge-invariant
@@ -55,9 +55,9 @@ NUM_PARALLEL_GENERATION_WORKERS=$(( MINI_BATCH_SIZE * 2 ))
 #----------------
 # Infrastructure setup.
 #----------------
-NUM_INFERENCE_ENGINES=2
+NUM_INFERENCE_ENGINES=4
 TP_SIZE=1
-NUM_POLICY_GPUS=2
+NUM_POLICY_GPUS=4
 ENABLE_RATE_LIMITING=true  # Enable rate/concurrency limiting for trajectory submissions
 TRAJECTORIES_PER_SECOND=5  # Maximum trajectories per second (must be >= 1.0, fractional values like 1.5 are supported). null or omit to disable rate limiting
 MAX_CONCURRENCY=128        # Maximum concurrent trial.run() calls allowed (must be >= 1). null or omit to disable concurrency limiting
@@ -66,7 +66,7 @@ MAX_CONCURRENCY=128        # Maximum concurrent trial.run() calls allowed (must 
 uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.harbor.entrypoints.main_harbor_fully_async \
   data.train_data=$TRAIN_DATA \
   data.val_data=$EVAL_DATA \
-  trainer.policy.model.path=Qwen/Qwen3.5-4B \
+  trainer.policy.model.path=/local2/data/jc6183/models/Qwen3.5-4B \
   generator.inference_engine.served_model_name=Qwen3.5-4B \
   harbor_trial_config.trials_dir=$TRIALS_DIR \
   trainer.export_path=$EXPORTS_DIR \
@@ -99,7 +99,7 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   trainer.epochs=3 \
   trainer.eval_batch_size=128 \
   trainer.eval_before_train=false \
-  trainer.eval_interval=30 \
+  trainer.eval_interval=0 \
   trainer.update_epochs_per_batch=1 \
   trainer.train_batch_size=$MINI_BATCH_SIZE \
   trainer.policy_mini_batch_size=$MINI_BATCH_SIZE \
@@ -107,7 +107,7 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   trainer.micro_train_batch_size_per_gpu=1 \
   trainer.ckpt_interval=3 \
   trainer.max_ckpts_to_keep=1 \
-  trainer.hf_save_interval=55 \
+  trainer.hf_save_interval=30 \
   trainer.algorithm.max_seq_len=$MAX_MODEL_LEN \
   trainer.policy.optimizer_config.lr=1.0e-6 \
   generator.step_wise_trajectories=true \
@@ -135,8 +135,10 @@ uv run --isolated --extra fsdp --extra harbor -m examples.train_integrations.har
   trainer.algorithm.eps_clip_low=0.2 \
   trainer.algorithm.eps_clip_high=0.28 \
   trainer.max_tokens_per_microbatch=32768 \
+  trainer.lm_head_tile_size=4096 \
   trainer.remove_microbatch_padding=true \
   generator.inference_engine.router_init_kwargs.port=18090 \
+  generator.inference_engine.router_init_kwargs.policy=cache_aware \
   generator.remote.protocol=forkrl \
   generator.remote.endpoint=http://127.0.0.1:18083 \
   generator.remote.local_task_root=$DATA_DIR \
