@@ -56,6 +56,10 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
     chunked_entropy_from_logits,
     logprobs_from_logits,
 )
+from skyrl.backends.skyrl_train.workers.tiled_lm_head import (
+    install_tiled_lm_head,
+    set_tiled_lm_head_call,
+)
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,7 @@ class HFModelWrapper(nn.Module):
         meta_init: bool = False,
         language_model_only: bool = False,
         logprobs_chunk_size: int = 1024,
+        lm_head_tile_size: int = 0,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -332,6 +337,9 @@ class HFModelWrapper(nn.Module):
             logger.info(f"Packed-sequence boundaries passed to {len(self._packed_gdn_layers)} Gated DeltaNet layers")
 
         self.logprobs_chunk_size = logprobs_chunk_size
+        self.lm_head_tile_size = lm_head_tile_size
+        if lm_head_tile_size > 0:
+            install_tiled_lm_head(self.model, lm_head_tile_size)
 
         # TODO (sumanthrh): do the same for `logprobs_from_logits` and test.
         # Credits: https://www.tylerromero.com/posts/2025-02-selective-log-softmax/#efficient-solution
@@ -428,6 +436,15 @@ class HFModelWrapper(nn.Module):
             if support_channels is not None:
                 support_channels = support_channels.slice_for_sequence_parallel(self.sequence_parallel_size)
 
+        if self.lm_head_tile_size > 0:
+            if support_channels is not None:
+                raise ValueError("lm_head_tile_size does not support sample-support replay")
+            if compute_entropy and entropy_requires_grad:
+                raise ValueError("lm_head_tile_size computes entropy without gradient, so it does not support an entropy loss")
+            tiled_call = set_tiled_lm_head_call(
+                self.model, labels=sequences_rolled, temperature=temperature, compute_entropy=compute_entropy
+            )
+
         if self.is_vlm:
             # NOTE: transformers v5 introduced `mm_token_type_ids` to distinguish text
             # vs. multimodal tokens, and expects it to be populated at tokenization.
@@ -459,34 +476,38 @@ class HFModelWrapper(nn.Module):
         else:
             output = self.model(sequences_fwd, attention_mask=attention_mask_fwd, position_ids=position_ids_fwd)
 
-        logits_BSV = output["logits"]
-        logits_BSV.div_(temperature)
-
         support_entropy = None
-        if support_channels is not None:
-            # FSDP supplies unsharded, temperature-scaled logits.
-            support_scores = score_aligned_sample_support(
-                logits_BSV,
-                sequences_rolled,
-                support_channels.row_ids,
-                support_channels.loss_mask,
-                sample_support,
-                vocab_start_index=0,
-                vocab_end_index=logits_BSV.shape[-1],
-                tp_group=None,
-                compute_entropy=compute_entropy,
-                entropy_requires_grad=compute_entropy and entropy_requires_grad,
-                centering_weight=centering_weight,
-            )
-            log_probs = support_scores.logprobs
-            support_entropy = support_scores.entropy
+        if self.lm_head_tile_size > 0:
+            # The tiled lm-head returned log-probs (see install_tiled_lm_head).
+            log_probs, support_entropy = output["logits"], tiled_call.entropy
         else:
-            # NOTE: this is slightly inaccurate with sample packing because last token from nth seq -> first token of n+1th seq loss is added.
-            log_probs = logprobs_from_logits(
-                logits_BSV,
-                sequences_rolled,
-                inplace_backward=True,
-            )
+            logits_BSV = output["logits"]
+            logits_BSV.div_(temperature)
+
+            if support_channels is not None:
+                # FSDP supplies unsharded, temperature-scaled logits.
+                support_scores = score_aligned_sample_support(
+                    logits_BSV,
+                    sequences_rolled,
+                    support_channels.row_ids,
+                    support_channels.loss_mask,
+                    sample_support,
+                    vocab_start_index=0,
+                    vocab_end_index=logits_BSV.shape[-1],
+                    tp_group=None,
+                    compute_entropy=compute_entropy,
+                    entropy_requires_grad=compute_entropy and entropy_requires_grad,
+                    centering_weight=centering_weight,
+                )
+                log_probs = support_scores.logprobs
+                support_entropy = support_scores.entropy
+            else:
+                # NOTE: this is slightly inaccurate with sample packing because last token from nth seq -> first token of n+1th seq loss is added.
+                log_probs = logprobs_from_logits(
+                    logits_BSV,
+                    sequences_rolled,
+                    inplace_backward=True,
+                )
 
         batch_size, seqlen = attention_mask.shape
 

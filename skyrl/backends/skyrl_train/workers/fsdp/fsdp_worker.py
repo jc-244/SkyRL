@@ -87,6 +87,7 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
             meta_init=use_meta,
             language_model_only=self.cfg.policy.language_model_only,
             logprobs_chunk_size=self.cfg.logprobs_chunk_size,
+            lm_head_tile_size=self.cfg.lm_head_tile_size,
         )
         self._seq_parallel_monkey_patch(model=wrapped_model.model)
 
@@ -353,6 +354,7 @@ class FSDPRefWorkerBase(RefWorkerBase):
             meta_init=use_meta,
             language_model_only=self.cfg.ref.language_model_only,
             logprobs_chunk_size=self.cfg.logprobs_chunk_size,
+            lm_head_tile_size=self.cfg.lm_head_tile_size,
         )
         self._seq_parallel_monkey_patch(model=wrapped_model.model)
 

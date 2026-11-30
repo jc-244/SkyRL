@@ -2021,6 +2021,11 @@ class TrainerConfig(BaseConfig):
     This lowers peak GPU memory at the cost of ~2x wall-clock time.
     ``None`` disables chunking (Megatron backend only; FSDP requires a positive int).
     See https://github.com/NovaSky-AI/SkyRL/pull/1610 for more details."""
+    lm_head_tile_size: int = 0
+    """FSDP backend: when > 0, log-probs (and entropy) are computed from the final hidden states in tiles of
+    this many tokens, and the backward pass recomputes each tile's logits, so the full (tokens x vocab)
+    logits and their gradient are never held in memory. Peak memory then no longer grows with
+    sequence length x vocab size. ``0`` computes the full logits."""
     vocab_entropy_chunk_size: Optional[int] = 0
     """Chunk size along the sequence dimension when computing Megatron vocab entropy.
     ``0`` auto-sizes from the local vocab shard size and ``vocab_entropy_chunk_memory_mb``.
