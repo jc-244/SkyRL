@@ -417,6 +417,7 @@ class AdvantageEstimator(StrEnum):
     GAE = "gae"
     GRPO = "grpo"
     SF_GRPO = "sf-grpo"
+    FORKRL_CPU = "forkrl_cpu"
     RLOO = "rloo"
     REINFORCE_PP = "reinforce++"
     MAXRL = "maxrl"
@@ -443,6 +444,8 @@ class AdvantageEstimatorRegistry(BaseFunctionRegistry):
         ae_avail = set(cls.list_available())
         ae_types = {
             "grpo": [AdvantageEstimator.GRPO, compute_grpo_outcome_advantage],
+            "sf-grpo": [AdvantageEstimator.SF_GRPO, compute_sf_grpo_outcome_advantage],
+            "forkrl_cpu": [AdvantageEstimator.FORKRL_CPU, compute_forkrl_cpu_advantage],
             "gae": [AdvantageEstimator.GAE, compute_gae_advantage_return],
             "rloo": [AdvantageEstimator.RLOO, compute_rloo_outcome_advantage],
             "reinforce++": [AdvantageEstimator.REINFORCE_PP, compute_reinforce_plus_plus_outcome_advantage],
@@ -1490,6 +1493,13 @@ def compute_grpo_outcome_advantage(
 def compute_sf_grpo_outcome_advantage(*args, **kwargs):
     """GRPO baseline; the trainer adds token-aligned credit after broadcasting to steps."""
     return compute_grpo_outcome_advantage(*args, **kwargs)
+
+
+@register_advantage_estimator(AdvantageEstimator.FORKRL_CPU)
+def compute_forkrl_cpu_advantage(token_level_rewards: torch.Tensor, response_mask: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+    """Placeholder; RayPPOTrainer populates exact token-level CPU advantages from advantage_adjustments."""
+    zeros = torch.zeros_like(token_level_rewards) * response_mask
+    return zeros, zeros
 
 
 @register_advantage_estimator(AdvantageEstimator.MAXRL)

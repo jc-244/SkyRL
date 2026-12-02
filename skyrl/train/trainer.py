@@ -1030,18 +1030,21 @@ class RayPPOTrainer:
             },
         )
         training_input.metadata = {"uids": uids}
-        if self.cfg.trainer.algorithm.advantage_estimator == "sf-grpo":
+        adv_est = self.cfg.trainer.algorithm.advantage_estimator
+        if adv_est in ("sf-grpo", "forkrl_cpu"):
             adjustments = generator_output.get("advantage_adjustments")
             if adjustments is None or len(adjustments) != len(response_ids):
-                raise ValueError("sf-grpo requires credit aligned with every response")
+                raise ValueError(f"{adv_est} requires token-aligned advantage_adjustments for every response")
             credit = torch.zeros_like(rewards_tensor)
             for row, (tokens, delta) in enumerate(zip(response_ids, adjustments, strict=True)):
                 if len(delta) != len(tokens):
-                    raise ValueError("sf-grpo credit length does not match response tokens")
+                    raise ValueError(f"{adv_est} adjustment length does not match response tokens")
                 if delta:
                     credit[row, -len(delta) :] = torch.as_tensor(delta, dtype=credit.dtype)
-            if not torch.isfinite(credit).all() or (credit > 0).any():
-                raise ValueError("sf-grpo credit must be finite and non-positive")
+            if not torch.isfinite(credit).all():
+                raise ValueError(f"{adv_est} advantages must be finite")
+            if adv_est == "sf-grpo" and (credit > 0).any():
+                raise ValueError("sf-grpo credit must be non-positive")
             training_input["advantage_adjustments"] = credit
         if generator_output.get("reward_valid") is not None:
             training_input.metadata["reward_valid"] = generator_output["reward_valid"]
@@ -1333,6 +1336,13 @@ class RayPPOTrainer:
             credit = data.pop("advantage_adjustments")
             mask = data["response_mask"].bool() & data["loss_mask"].bool()
             advantages = advantages + credit.to(advantages.device) * mask
+        elif self.cfg.trainer.algorithm.advantage_estimator == "forkrl_cpu":
+            # Direct passthrough of CPU-computed per-turn advantages (SGCD+DepGPO / DepGPO / RLOO / GRPO),
+            # preserved token-for-token across merge_stepwise_output, zero_variance_filter, and sample_full_batch!
+            cpu_adv = data.pop("advantage_adjustments")
+            mask = data["response_mask"].bool() & data["loss_mask"].bool()
+            advantages = cpu_adv.to(advantages.device) * mask
+            returns = advantages
         data["returns"] = returns
         data["advantages"] = advantages
 
