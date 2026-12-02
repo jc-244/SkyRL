@@ -901,17 +901,28 @@ def rollout_is_policy_loss(
 
     band = RatioBand.from_clip(config.eps_clip_low, config.eps_clip_high)
     ratio = sampler_ratio(log_probs - rollout_logprobs, out_dtype=log_probs.dtype)
-    in_range = band.contains(ratio)
-    calibrated_ratio = band.calibrate(ratio)
+    pos_in_range = band.contains(ratio)
+    pos_cal = band.calibrate(ratio)
+    if config.clip_ratio_c and config.clip_ratio_c > 0:
+        # Sign-aware Dual-Clip (Ye et al. 2020 / DepGPO Eq. 9): for negative advantages, keep active
+        # penalty on stale culprit tokens with r >= 1 - eps_low, capped at clip_ratio_c (3.0) instead of zeroing r >= 1.28!
+        neg_active = ratio >= (1.0 - config.eps_clip_low)
+        neg_cal = torch.where(neg_active, torch.clamp(ratio, max=float(config.clip_ratio_c)), torch.zeros_like(ratio))
+        calibrated_ratio = torch.where(advantages < 0, neg_cal, pos_cal)
+        in_range = torch.where(advantages < 0, neg_active & (ratio <= float(config.clip_ratio_c)), pos_in_range)
+    else:
+        calibrated_ratio = pos_cal
+        in_range = pos_in_range
 
     loss = -(calibrated_ratio.detach() * advantages * log_probs)
     if score_centering_term is not None:
         loss = loss + advantages * score_centering_term
     clip_ratio = masked_mean((~in_range).float(), loss_mask).mean().detach().item()
 
+    eff_old_log_probs = log_probs.detach() if old_log_probs is None else old_log_probs
     loss_metrics: dict[str, float] = {"clip_ratio": clip_ratio}
     loss, loss_mask, off_policy_metrics = apply_off_policy_correction(
-        loss, old_log_probs, rollout_logprobs, loss_mask, config.off_policy_correction
+        loss, eff_old_log_probs, rollout_logprobs, loss_mask, config.off_policy_correction
     )
     loss_metrics.update(off_policy_metrics)
 

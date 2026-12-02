@@ -109,3 +109,40 @@ def test_forkrl_cpu_merges_turns_preserving_exact_token_advantages_and_zero_vari
         is_last_step=merged["is_last_step"],
     )
     assert dropped == []
+
+
+def test_rollout_is_sign_aware_dual_clip_and_geo_mask_without_old_logprobs():
+    import torch
+    from skyrl.backends.skyrl_train.utils.ppo_utils import rollout_is_policy_loss
+    from skyrl.train.config import AlgorithmConfig
+
+    cfg = AlgorithmConfig()
+    cfg.policy_loss_type = "rollout_is"
+    cfg.eps_clip_low = 0.2
+    cfg.eps_clip_high = 0.28
+    cfg.clip_ratio_c = 3.0
+    cfg.off_policy_correction.sequence_mask_metric = "geometric"
+    cfg.off_policy_correction.geo_mask_low = 0.5
+    cfg.off_policy_correction.geo_mask_high = 2.0
+
+    # Token 0: positive adv, ratio = exp(0.1) = 1.105 (in [0.8, 1.28] -> active)
+    # Token 1: negative culprit adv = -2.0, ratio = exp(0.35) = 1.419 (> 1.28 -> MUST stay active and be penalized!)
+    # Token 2: negative culprit adv = -2.0, ratio = exp(1.5) = 4.48 (> 3.0 -> clamped to 3.0!)
+    rollout_lp = torch.tensor([[-1.0, -1.0, -2.0]], dtype=torch.float32)
+    log_probs = torch.tensor([[-0.9, -0.65, -0.5]], dtype=torch.float32, requires_grad=True)
+    advantages = torch.tensor([[1.0, -2.0, -2.0]], dtype=torch.float32)
+    loss_mask = torch.tensor([[1.0, 1.0, 1.0]], dtype=torch.float32)
+
+    loss, metrics = rollout_is_policy_loss(
+        log_probs=log_probs,
+        old_log_probs=None,  # skipped redundant pre-step policy forward!
+        advantages=advantages,
+        config=cfg,
+        loss_mask=loss_mask,
+        rollout_logprobs=rollout_lp,
+    )
+    loss.backward()
+    grads = log_probs.grad[0].tolist()
+    assert grads[0] < 0.0  # positive advantage increases log_prob
+    assert grads[1] > 2.8  # stale culprit at r=1.419 is actively pushed DOWN (not zeroed!)
+    assert grads[2] == pytest.approx(6.0, rel=1e-3)  # r=4.48 clamped at clip_ratio_c=3.0 -> -(-2.0 * 3.0) = +6.0!

@@ -1449,11 +1449,16 @@ class RayPPOTrainer:
             loss_without_old_logprobs = algorithm.cispo.cispo_anchor == "rollout"
         else:
             loss_without_old_logprobs = algorithm.policy_loss_type in LOSSES_WITHOUT_OLD_LOGPROBS
+        single_epoch_mask_only = (
+            self.cfg.trainer.update_epochs_per_batch == 1
+            and algorithm.off_policy_correction.tis_ratio_type is None
+            and not algorithm.use_tis
+        )
         return (
             loss_without_old_logprobs
             and training_input.get("rollout_logprobs", None) is not None
             and not algorithm.use_kl_in_reward
-            and not off_policy_correction_enabled(algorithm.off_policy_correction)
+            and (not off_policy_correction_enabled(algorithm.off_policy_correction) or single_epoch_mask_only)
         )
 
     @torch.no_grad()
