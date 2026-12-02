@@ -112,6 +112,28 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
         # standard CUDA memory; only subsequent activations use expandable segments.
         self._set_expandable_segments(True)
 
+        # Pre-warm and lock Policy GPU VRAM inside PyTorch's expandable_segments pool on
+        # dedicated non-colocated GPUs so shared-server users/scripts see ~85% VRAM claimed
+        # from step 0 and never co-schedule onto Policy GPUs mid-run.
+        lock_frac = float(os.environ.get("SKYRL_LOCK_POLICY_VRAM_FRACTION", "0.85"))
+        if (
+            lock_frac > 0.0
+            and not self.cfg.placement.colocate_all
+            and not self.cfg.algorithm.use_kl_loss
+            and not getattr(self.cfg.critic.model, "path", None)
+            and torch.cuda.is_available()
+        ):
+            try:
+                free_b, total_b = torch.cuda.mem_get_info()
+                used_b = total_b - free_b
+                target_b = int(total_b * min(lock_frac, 0.90))
+                if target_b > used_b + (256 << 20):
+                    reserve_b = target_b - used_b
+                    _guard = torch.empty(reserve_b, dtype=torch.uint8, device="cuda")
+                    del _guard
+            except Exception as exc:
+                logger.warning(f"Policy VRAM pre-reservation skipped: {exc}")
+
         # Created only on profiled ranks.
         self.profiler = build_profiler_from_policy_cfg(self.cfg)
 

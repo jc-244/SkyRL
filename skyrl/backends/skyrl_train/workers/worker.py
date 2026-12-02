@@ -355,7 +355,9 @@ class Worker(DistributedTorchRayActor):
         raise NotImplementedError()
 
     def empty_cache(self) -> None:
-        """Empty this worker's CUDA allocator cache."""
+        """Empty this worker's CUDA allocator cache (only when colocated on shared GPUs)."""
+        if not self.cfg.placement.colocate_all:
+            return
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -695,7 +697,8 @@ class Worker(DistributedTorchRayActor):
         if not engine.skyrl_handles_prefix_cache_reset:
             cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
 
-        torch.cuda.empty_cache()
+        if self.cfg.placement.colocate_all:
+            torch.cuda.empty_cache()
 
         # Under colocate_all the CUDA-IPC path calls cudaIpcGetMemHandle, which
         # is incompatible with the VMM addresses expandable segments use; some
@@ -706,11 +709,9 @@ class Worker(DistributedTorchRayActor):
 
         if cache_reset_task is not None:
             await cache_reset_task
-        # An engine whose send buffers are reused next step declares
-        # empty_cache_after_send=False: scrubbing them back to CUDA costs
-        # 0.25-0.53s per rank at 235B and buys nothing. Under colocation an
-        # inference engine wants the physical memory, so empty regardless.
-        if engine.skyrl_empty_cache_after_send or self.cfg.placement.colocate_all:
+        # Under non-colocated placement on shared lab servers, never return cached
+        # segments back to nvidia-smi between steps (avoids mid-run VRAM hijacking).
+        if self.cfg.placement.colocate_all:
             torch.cuda.empty_cache()
         torch.distributed.barrier()
 
