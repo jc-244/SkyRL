@@ -56,6 +56,90 @@ else:
     CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy = None, None, None
 
 
+
+@torch.no_grad()
+def _streaming_adamw_step(optimizer: optim.Optimizer) -> None:
+    """Exact AdamW step keeping exp_avg / exp_avg_sq on CPU and streaming one parameter at a time
+    through its parameter device. Peak extra GPU memory is ~2x the largest single parameter tensor
+    (e.g. ~5 GB for vocab embeddings) instead of the full 37 GB optimizer state.
+    """
+    from torch.distributed.tensor import DTensor
+
+    for group in optimizer.param_groups:
+        beta1, beta2 = group["betas"]
+        lr = group["lr"]
+        eps = group["eps"]
+        wd = group["weight_decay"]
+        if group.get("amsgrad", False) or group.get("maximize", False):
+            raise NotImplementedError("SKYRL_OFFLOAD_OPTIMIZER_ONLY does not support amsgrad/maximize")
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            is_dt = isinstance(p, DTensor)
+            p_loc = p.to_local() if is_dt else p
+            g_loc = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
+            if g_loc.dtype != p_loc.dtype or g_loc.device != p_loc.device:
+                g_loc = g_loc.to(device=p_loc.device, dtype=p_loc.dtype)
+
+            state = optimizer.state[p]
+            if len(state) == 0:
+                state["step"] = torch.tensor(0.0, dtype=torch.float32)
+                z1 = torch.zeros_like(p_loc, device="cpu")
+                z2 = torch.zeros_like(p_loc, device="cpu")
+                if is_dt:
+                    state["exp_avg"] = DTensor.from_local(z1, p.device_mesh, p.placements, run_check=False)
+                    state["exp_avg_sq"] = DTensor.from_local(z2, p.device_mesh, p.placements, run_check=False)
+                else:
+                    state["exp_avg"] = z1
+                    state["exp_avg_sq"] = z2
+
+            step_t = state["step"]
+            if step_t.device.type != "cpu":
+                step_t = step_t.to("cpu")
+            step_t = step_t + 1.0
+            state["step"] = step_t
+            step_val = float(step_t.item())
+
+            ea = state["exp_avg"]
+            eas = state["exp_avg_sq"]
+            m_cpu = ea.to_local() if isinstance(ea, DTensor) else ea
+            v_cpu = eas.to_local() if isinstance(eas, DTensor) else eas
+            if m_cpu.device.type != "cpu":
+                m_cpu = m_cpu.to("cpu")
+                state["exp_avg"] = (
+                    DTensor.from_local(m_cpu, ea.device_mesh, ea.placements, run_check=False)
+                    if isinstance(ea, DTensor)
+                    else m_cpu
+                )
+            if v_cpu.device.type != "cpu":
+                v_cpu = v_cpu.to("cpu")
+                state["exp_avg_sq"] = (
+                    DTensor.from_local(v_cpu, eas.device_mesh, eas.placements, run_check=False)
+                    if isinstance(eas, DTensor)
+                    else v_cpu
+                )
+
+            m_dev = m_cpu.to(device=p_loc.device, dtype=p_loc.dtype)
+            v_dev = v_cpu.to(device=p_loc.device, dtype=p_loc.dtype)
+
+            if wd != 0.0:
+                p_loc.mul_(1.0 - lr * wd)
+            m_dev.lerp_(g_loc, 1.0 - beta1)
+            v_dev.mul_(beta2).addcmul_(g_loc, g_loc, value=1.0 - beta2)
+            bc1 = 1.0 - beta1**step_val
+            bc2 = 1.0 - beta2**step_val
+            step_size = lr / bc1
+            denom = (v_dev.sqrt() / (bc2**0.5)).add_(eps)
+            p_loc.addcdiv_(m_dev, denom, value=-step_size)
+
+            m_cpu.copy_(m_dev)
+            v_cpu.copy_(v_dev)
+            del m_dev, v_dev
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 class FSDPStrategy(DistributedStrategy):
     """
     The strategy for training with FSDP.
@@ -89,6 +173,10 @@ class FSDPStrategy(DistributedStrategy):
             self.manual_offload_optimizer = self.optimizer_config.offload_after_step and self.manual_offload
         else:
             self.manual_offload_optimizer = False
+        self.offload_optimizer_only = (
+            os.environ.get("SKYRL_OFFLOAD_OPTIMIZER_ONLY", "0").strip().lower() in ("1", "true", "yes")
+            and self.manual_offload
+        )
 
         # LoRA related configs
         self.is_lora = self.model_config.lora.rank > 0 if self.model_config is not None else False
@@ -140,7 +228,12 @@ class FSDPStrategy(DistributedStrategy):
         if self.manual_offload:
             if backload_model:
                 load_fsdp2_model_to_gpu(model)
-            if optimizer is not None and self.manual_offload_optimizer and backload_optimizer:
+            if (
+                optimizer is not None
+                and self.manual_offload_optimizer
+                and backload_optimizer
+                and not self.offload_optimizer_only
+            ):
                 load_fsdp_optimizer(optimizer, torch.cuda.current_device())
 
         torch.cuda.synchronize()
@@ -179,7 +272,10 @@ class FSDPStrategy(DistributedStrategy):
             optimizer.zero_grad()
             return grad_norm
 
-        optimizer.step()
+        if self.offload_optimizer_only and isinstance(optimizer, optim.AdamW):
+            _streaming_adamw_step(optimizer)
+        else:
+            optimizer.step()
         if scheduler is not None:
             scheduler.step()
         optimizer.zero_grad()
@@ -526,6 +622,23 @@ class FSDPStrategy(DistributedStrategy):
             if optimizer is not None and load_optimizer_states and optimizer_state_dict:
                 optimizer.load_state_dict(optimizer_state_dict)
                 self.print(f"[rank-{rank}]: Successfully loaded optimizer state")
+                if self.offload_optimizer_only:
+                    offload_fsdp_optimizer(optimizer)
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                        lock_frac = float(os.environ.get("SKYRL_LOCK_POLICY_VRAM_FRACTION", "0.0"))
+                        if lock_frac > 0.0:
+                            try:
+                                free_b, total_b = torch.cuda.mem_get_info()
+                                used_b = total_b - free_b
+                                target_b = int(total_b * min(lock_frac, 0.90))
+                                if target_b > used_b + (256 << 20):
+                                    _guard = torch.empty(target_b - used_b, dtype=torch.uint8, device="cuda")
+                                    del _guard
+                            except Exception:
+                                pass
+                    self.print(f"[rank-{rank}]: Offloaded loaded optimizer state to CPU (SKYRL_OFFLOAD_OPTIMIZER_ONLY=1)")
 
             # Load scheduler state dict if scheduler object is provided and loading is requested
             if scheduler is not None and load_lr_scheduler_states:
