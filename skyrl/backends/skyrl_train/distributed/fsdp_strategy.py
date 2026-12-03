@@ -57,6 +57,26 @@ else:
 
 
 
+
+def _reconstruct_full_cpu_tensor(shards: list) -> torch.Tensor:
+    from torch.distributed.tensor import DTensor, Shard
+
+    s0 = shards[0]
+    if not isinstance(s0, DTensor):
+        return s0.detach().cpu().clone()
+    if len(shards) == 1:
+        return s0.to_local().detach().cpu().clone()
+    shard_dim = next((pl.dim for pl in s0.placements if isinstance(pl, Shard)), None)
+    if shard_dim is None:
+        return s0.to_local().detach().cpu().clone()
+    cat = torch.cat([s.to_local().detach().cpu() for s in shards], dim=shard_dim)
+    if cat.shape[shard_dim] > s0.shape[shard_dim]:
+        cat = cat.narrow(shard_dim, 0, s0.shape[shard_dim])
+    if cat.shape != s0.shape:
+        raise RuntimeError(f"Checkpoint reshard shape mismatch: got {cat.shape}, expected {s0.shape}")
+    return cat.contiguous()
+
+
 @torch.no_grad()
 def _streaming_adamw_step(optimizer: optim.Optimizer) -> None:
     """Exact AdamW step keeping exp_avg / exp_avg_sq on CPU and streaming one parameter at a time
@@ -572,9 +592,28 @@ class FSDPStrategy(DistributedStrategy):
         if isinstance(model, HFModelWrapper):
             load_model = model.model
 
-        # Define paths for loading individual rank files
+        # Define paths for loading individual rank files (with automatic M -> W FSDP2 resharding!)
         rank = self.get_rank()
         world_size = self.world_size
+
+        saved_ws = world_size
+        cfg_meta_path = os.path.join(ckpt_dir, "fsdp_config.json")
+        if io.exists(cfg_meta_path):
+            with io.open_file(cfg_meta_path, "r") as f:
+                saved_ws = int(json.load(f).get("world_size", world_size))
+
+        if saved_ws != world_size:
+            return self._load_checkpoint_reshard(
+                load_model=load_model,
+                ckpt_dir=ckpt_dir,
+                saved_ws=saved_ws,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                tag=tag,
+                load_module_strict=load_module_strict,
+                load_optimizer_states=load_optimizer_states,
+                load_lr_scheduler_states=load_lr_scheduler_states,
+            )
 
         model_file = f"model_world_size_{world_size}_rank_{rank}.pt"
         optim_file = f"optim_world_size_{world_size}_rank_{rank}.pt"
@@ -664,6 +703,186 @@ class FSDPStrategy(DistributedStrategy):
 
         self.print(f"[rank-{rank}]: Checkpoint loaded successfully from {ckpt_dir}")
 
+        return ckpt_dir, states
+
+
+    def _load_checkpoint_reshard(
+        self,
+        load_model,
+        ckpt_dir: str,
+        saved_ws: int,
+        optimizer=None,
+        scheduler=None,
+        tag=None,
+        load_module_strict: bool = True,
+        load_optimizer_states: bool = True,
+        load_lr_scheduler_states: bool = True,
+    ):
+        import warnings
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+        from torch.distributed.tensor import DTensor, distribute_tensor
+
+        rank = self.get_rank()
+        world_size = self.world_size
+        self.print(f"[rank-{rank}]: Auto-resharding FSDP2 checkpoint from world_size={saved_ws} -> {world_size}")
+
+        extra_rank = min(rank, saved_ws - 1)
+        needed_files = [f"extra_state_world_size_{saved_ws}_rank_{extra_rank}.pt"]
+        if rank == 0:
+            for r in range(saved_ws):
+                needed_files.append(f"model_world_size_{saved_ws}_rank_{r}.pt")
+                if optimizer is not None and load_optimizer_states:
+                    needed_files.append(f"optim_world_size_{saved_ws}_rank_{r}.pt")
+
+        with io.local_read_files(ckpt_dir, list(dict.fromkeys(needed_files))) as read_dir:
+            extra_path = os.path.join(read_dir, f"extra_state_world_size_{saved_ws}_rank_{extra_rank}.pt")
+            if not io.exists(extra_path):
+                raise FileNotFoundError(f"Extra state checkpoint not found: {extra_path}")
+            with io.open_file(extra_path, "rb") as f:
+                extra_state_dict = torch.load(f, map_location="cpu", weights_only=False)
+
+            full_msd = {}
+            if rank == 0:
+                model_sds = []
+                for r in range(saved_ws):
+                    mp_r = os.path.join(read_dir, f"model_world_size_{saved_ws}_rank_{r}.pt")
+                    if not io.exists(mp_r):
+                        raise FileNotFoundError(f"Model shard not found: {mp_r}")
+                    model_sds.append(torch.load(mp_r, map_location="cpu", weights_only=False, mmap=True))
+                for k in list(model_sds[0].keys()):
+                    full_msd[k] = _reconstruct_full_cpu_tensor([sd[k] for sd in model_sds])
+                del model_sds
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                set_model_state_dict(
+                    load_model,
+                    full_msd,
+                    options=StateDictOptions(
+                        full_state_dict=True,
+                        broadcast_from_rank0=True,
+                        strict=load_module_strict,
+                    ),
+                )
+            del full_msd
+            gc.collect()
+            self.print(f"[rank-{rank}]: Resharded model state dict ({saved_ws} -> {world_size})")
+
+            if optimizer is not None and load_optimizer_states:
+                opt_ok = [False]
+                optim_sds = None
+                if rank == 0:
+                    opt_paths = [os.path.join(read_dir, f"optim_world_size_{saved_ws}_rank_{r}.pt") for r in range(saved_ws)]
+                    if all(io.exists(op) for op in opt_paths):
+                        optim_sds = [torch.load(op, map_location="cpu", weights_only=False, mmap=True) for op in opt_paths]
+                        opt_ok = [True]
+                dist.broadcast_object_list(opt_ok, src=0)
+
+                if opt_ok[0]:
+                    flat_params = [param for g in optimizer.param_groups for param in g["params"]]
+                    optimizer.state.clear()
+                    pg_meta = [
+                        [{k: v for k, v in g.items() if k != "params"} for g in optim_sds[0]["param_groups"]]
+                        if rank == 0
+                        else None
+                    ]
+                    dist.broadcast_object_list(pg_meta, src=0)
+                    for live_g, saved_g in zip(optimizer.param_groups, pg_meta[0]):
+                        live_g.update(saved_g)
+
+                    comm_dev = (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if dist.get_backend() == "nccl" and torch.cuda.is_available()
+                        else torch.device("cpu")
+                    )
+                    for idx, param in enumerate(flat_params):
+                        meta = [None]
+                        if rank == 0 and idx in optim_sds[0]["state"] and len(optim_sds[0]["state"][idx]) > 0:
+                            st0 = optim_sds[0]["state"][idx]
+                            meta = [(float(st0["step"].item()), st0["exp_avg"].dtype)]
+                        dist.broadcast_object_list(meta, src=0)
+                        if meta[0] is None:
+                            continue
+                        step_val, st_dtype = meta[0]
+                        if rank == 0:
+                            st_shards = [osd["state"][idx] for osd in optim_sds]
+                            ea_buf = _reconstruct_full_cpu_tensor([s["exp_avg"] for s in st_shards]).to(
+                                device=comm_dev, dtype=st_dtype
+                            )
+                            eas_buf = _reconstruct_full_cpu_tensor([s["exp_avg_sq"] for s in st_shards]).to(
+                                device=comm_dev, dtype=st_dtype
+                            )
+                        else:
+                            ea_buf = torch.empty(param.shape, dtype=st_dtype, device=comm_dev)
+                            eas_buf = torch.empty(param.shape, dtype=st_dtype, device=comm_dev)
+                        dist.broadcast(ea_buf, src=0)
+                        dist.broadcast(eas_buf, src=0)
+                        if isinstance(param, DTensor):
+                            ea_dt = distribute_tensor(ea_buf, param.device_mesh, param.placements)
+                            eas_dt = distribute_tensor(eas_buf, param.device_mesh, param.placements)
+                        else:
+                            ea_dt, eas_dt = ea_buf.clone(), eas_buf.clone()
+                        del ea_buf, eas_buf
+
+                        if self.offload_optimizer_only:
+                            if isinstance(ea_dt, DTensor):
+                                ea_dt = DTensor.from_local(
+                                    ea_dt.to_local().to("cpu"), ea_dt.device_mesh, ea_dt.placements, run_check=False
+                                )
+                                eas_dt = DTensor.from_local(
+                                    eas_dt.to_local().to("cpu"), eas_dt.device_mesh, eas_dt.placements, run_check=False
+                                )
+                            else:
+                                ea_dt = ea_dt.to("cpu")
+                                eas_dt = eas_dt.to("cpu")
+                            step_dev = torch.device("cpu")
+                        else:
+                            step_dev = param.to_local().device if isinstance(param, DTensor) else param.device
+
+                        optimizer.state[param] = {
+                            "step": torch.tensor(step_val, dtype=torch.float32, device=step_dev),
+                            "exp_avg": ea_dt,
+                            "exp_avg_sq": eas_dt,
+                        }
+                    del optim_sds
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                        if self.offload_optimizer_only:
+                            lock_frac = float(os.environ.get("SKYRL_LOCK_POLICY_VRAM_FRACTION", "0.0"))
+                            if lock_frac > 0.0:
+                                try:
+                                    free_b, total_b = torch.cuda.mem_get_info()
+                                    used_b = total_b - free_b
+                                    target_b = int(total_b * min(lock_frac, 0.90))
+                                    if target_b > used_b + (256 << 20):
+                                        _guard = torch.empty(target_b - used_b, dtype=torch.uint8, device="cuda")
+                                        del _guard
+                                except Exception:
+                                    pass
+                    self.print(
+                        f"[rank-{rank}]: Resharded optimizer state ({saved_ws} -> {world_size}, "
+                        f"offload_optimizer_only={self.offload_optimizer_only})"
+                    )
+
+            lr_scheduler_state_dict = extra_state_dict.get("lr_scheduler", {})
+            if scheduler is not None and load_lr_scheduler_states and lr_scheduler_state_dict:
+                scheduler.load_state_dict(lr_scheduler_state_dict)
+                self.print(f"[rank-{rank}]: Successfully loaded scheduler state")
+
+        if rank < saved_ws and "rng" in extra_state_dict:
+            self.load_rng_state(extra_state_dict["rng"])
+
+        dist.barrier()
+        states = {
+            "client_state": extra_state_dict.get("client_state", {}),
+            "tag": extra_state_dict.get("tag", tag),
+            "fsdp_strategy": extra_state_dict.get("fsdp_strategy", self.fsdp_strategy),
+            "world_size": world_size,
+            "rank": rank,
+        }
+        self.print(f"[rank-{rank}]: Checkpoint resharded & loaded successfully from {ckpt_dir}")
         return ckpt_dir, states
 
     # TODO (erictang000): Test in multi-node setting
