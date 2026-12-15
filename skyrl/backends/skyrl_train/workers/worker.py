@@ -1221,6 +1221,10 @@ class PolicyWorkerBase(Worker):
                 entropy_BS = entropy_BS[:, -num_actions - 1 : -1]
                 entropy = masked_mean(entropy_BS, loss_mask)
 
+            # Autograd retains logits until their backward runs; do not also keep
+            # the full vocabulary tensor alive throughout the decoder backward.
+            del output
+
             if self.cfg.algorithm.use_entropy_loss:
                 entropy_loss_term = entropy * self.cfg.algorithm.entropy_loss_coef
             else:
